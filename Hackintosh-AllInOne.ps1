@@ -5,6 +5,7 @@ param(
     [switch]$SetupOnly,
     [switch]$UpdateOnly,
     [switch]$CheckOnly,
+    [switch]$SummaryOnly,
     [switch]$NoPause
 )
 
@@ -124,8 +125,23 @@ $script:Translations = @{
         ActionLanguageDesc = "Switch between English and French."
         ActionRequirementsTitle = "Check dependencies"
         ActionRequirementsDesc = "Show Git, Python, PowerShell, and admin status."
+        ActionSummaryTitle = "Code summary"
+        ActionSummaryDesc = "Count project files, script lines, docs, and totals."
         ActionExitTitle = "Exit"
         ActionExitDesc = "Close the launcher."
+        CodeSummaryTitle = "Code summary"
+        CodeSummaryScope = "Scope: tracked project files and non-ignored local files."
+        CodeSummaryFiles = "Files counted"
+        CodeSummaryTotalLines = "Total lines"
+        CodeSummaryNonEmptyLines = "Non-empty lines"
+        CodeSummaryBlankLines = "Blank lines"
+        CodeSummaryScriptLines = "Script lines"
+        CodeSummaryDocsLines = "Docs / guide lines"
+        CodeSummaryByType = "Lines by file type"
+        CodeSummaryLargestFiles = "Largest files"
+        CodeSummaryNoFiles = "No countable files found."
+        CodeSummaryLineUnit = "lines"
+        CodeSummaryFileUnit = "files"
         MenuInstallAll = "1. Install / update all tools"
         MenuOpCore = "2. Launch OpCore-Simplify"
         MenuUsb = "3. Launch USBToolBox"
@@ -212,8 +228,23 @@ $script:Translations = @{
         ActionLanguageDesc = "Basculer entre anglais et francais."
         ActionRequirementsTitle = "Verifier les dependances"
         ActionRequirementsDesc = "Affiche Git, Python, PowerShell et le statut admin."
+        ActionSummaryTitle = "Resume du code"
+        ActionSummaryDesc = "Compte les fichiers, lignes de script, docs et totaux."
         ActionExitTitle = "Quitter"
         ActionExitDesc = "Ferme le lanceur."
+        CodeSummaryTitle = "Resume du code"
+        CodeSummaryScope = "Portee: fichiers suivis par Git et fichiers locaux non ignores."
+        CodeSummaryFiles = "Fichiers comptes"
+        CodeSummaryTotalLines = "Lignes totales"
+        CodeSummaryNonEmptyLines = "Lignes non vides"
+        CodeSummaryBlankLines = "Lignes vides"
+        CodeSummaryScriptLines = "Lignes de script"
+        CodeSummaryDocsLines = "Lignes de docs / guides"
+        CodeSummaryByType = "Lignes par type de fichier"
+        CodeSummaryLargestFiles = "Plus gros fichiers"
+        CodeSummaryNoFiles = "Aucun fichier comptabilisable trouve."
+        CodeSummaryLineUnit = "lignes"
+        CodeSummaryFileUnit = "fichiers"
         MenuInstallAll = "1. Installer / mettre a jour tous les outils"
         MenuOpCore = "2. Lancer OpCore-Simplify"
         MenuUsb = "3. Lancer USBToolBox"
@@ -278,7 +309,25 @@ function Set-AppLanguage {
 
     if ($Persist) {
         New-Item -ItemType Directory -Force -Path $script:ConfigDir | Out-Null
-        Set-Content -LiteralPath $script:LanguageFile -Value $script:Language -Encoding ASCII
+
+        for ($attempt = 1; $attempt -le 3; $attempt++) {
+            try {
+                [System.IO.File]::WriteAllText(
+                    $script:LanguageFile,
+                    $script:Language,
+                    [System.Text.Encoding]::ASCII
+                )
+                return
+            }
+            catch {
+                if ($attempt -eq 3) {
+                    Write-Warn "Could not save language preference: $($_.Exception.Message)"
+                    return
+                }
+
+                Start-Sleep -Milliseconds 150
+            }
+        }
     }
 }
 
@@ -876,6 +925,195 @@ function Write-DependencyStatus {
     }
 }
 
+function Write-SummaryMetric {
+    param(
+        [string]$Label,
+        [int]$Value,
+        [ConsoleColor]$Color = [ConsoleColor]::White
+    )
+
+    Write-Host -NoNewline "  "
+    Write-Host -NoNewline ($Label + ": ").PadRight(26) -ForegroundColor DarkGray
+    Write-Host $Value -ForegroundColor $Color
+}
+
+function Get-CodeFileKind {
+    param([string]$RelativePath)
+
+    $name = [System.IO.Path]::GetFileName($RelativePath)
+    $extension = [System.IO.Path]::GetExtension($RelativePath).ToLowerInvariant()
+
+    switch ($extension) {
+        ".ps1" { return "PowerShell" }
+        ".psm1" { return "PowerShell" }
+        ".bat" { return "Batch" }
+        ".cmd" { return "Batch" }
+        ".md" { return "Markdown" }
+        ".json" { return "JSON" }
+        ".yml" { return "YAML" }
+        ".yaml" { return "YAML" }
+        ".txt" { return "Text" }
+        default {
+            if ($name -eq ".gitignore") {
+                return "Git config"
+            }
+
+            if ([string]::IsNullOrWhiteSpace($extension)) {
+                return "Other"
+            }
+
+            return $extension.TrimStart(".").ToUpperInvariant()
+        }
+    }
+}
+
+function Test-CountableFile {
+    param([string]$RelativePath)
+
+    $name = [System.IO.Path]::GetFileName($RelativePath)
+    $extension = [System.IO.Path]::GetExtension($RelativePath).ToLowerInvariant()
+    $countableExtensions = @(".ps1", ".psm1", ".bat", ".cmd", ".md", ".json", ".yml", ".yaml", ".txt")
+
+    return (($countableExtensions -contains $extension) -or ($name -eq ".gitignore"))
+}
+
+function Get-WorkspaceRelativePath {
+    param([string]$Path)
+
+    $root = [System.IO.Path]::GetFullPath($script:RootDir).TrimEnd(
+        [System.IO.Path]::DirectorySeparatorChar,
+        [System.IO.Path]::AltDirectorySeparatorChar
+    ) + [System.IO.Path]::DirectorySeparatorChar
+
+    $fullPath = [System.IO.Path]::GetFullPath($Path)
+    if ($fullPath.StartsWith($root, [System.StringComparison]::OrdinalIgnoreCase)) {
+        return $fullPath.Substring($root.Length)
+    }
+
+    return $fullPath
+}
+
+function Get-ProjectSummaryFiles {
+    $files = @()
+
+    if (Test-CommandExists -Command "git") {
+        try {
+            $files = & git -C $script:RootDir ls-files --cached --others --exclude-standard
+        }
+        catch {
+            $files = @()
+        }
+    }
+
+    if (-not $files -or $files.Count -eq 0) {
+        $excludedRoots = @(".git", "tools", "output", "config")
+        $files = Get-ChildItem -LiteralPath $script:RootDir -Recurse -File -Force |
+            Where-Object {
+                $relative = Get-WorkspaceRelativePath -Path $_.FullName
+                $top = ($relative -split '[\\/]')[0]
+                $excludedRoots -notcontains $top
+            } |
+            ForEach-Object { Get-WorkspaceRelativePath -Path $_.FullName }
+    }
+
+    $files |
+        Where-Object { Test-CountableFile -RelativePath $_ } |
+        Sort-Object -Unique
+}
+
+function Get-CodeSummary {
+    $summary = [ordered]@{
+        Files = @()
+        TotalLines = 0
+        NonEmptyLines = 0
+        BlankLines = 0
+        ScriptLines = 0
+        DocsLines = 0
+    }
+
+    foreach ($relativePath in (Get-ProjectSummaryFiles)) {
+        $fullPath = Join-Path $script:RootDir $relativePath
+        if (-not (Test-Path -LiteralPath $fullPath)) {
+            continue
+        }
+
+        $lines = @(Get-Content -LiteralPath $fullPath -ErrorAction Stop)
+        $totalLines = $lines.Count
+        $nonEmptyLines = @($lines | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }).Count
+        $blankLines = $totalLines - $nonEmptyLines
+        $kind = Get-CodeFileKind -RelativePath $relativePath
+
+        $summary.Files += [pscustomobject]@{
+            Path = $relativePath
+            Kind = $kind
+            Lines = $totalLines
+            NonEmpty = $nonEmptyLines
+            Blank = $blankLines
+        }
+
+        $summary.TotalLines += $totalLines
+        $summary.NonEmptyLines += $nonEmptyLines
+        $summary.BlankLines += $blankLines
+
+        if ($kind -in @("PowerShell", "Batch")) {
+            $summary.ScriptLines += $totalLines
+        }
+        elseif ($kind -in @("Markdown", "Text")) {
+            $summary.DocsLines += $totalLines
+        }
+    }
+
+    return $summary
+}
+
+function Show-CodeSummary {
+    Initialize-Workspace
+    $summary = Get-CodeSummary
+
+    Write-Host ""
+    Write-UiRule -Color Cyan
+    Write-Host ("  " + (Get-Text "CodeSummaryTitle")) -ForegroundColor White
+    Write-Host ("  " + (Get-Text "CodeSummaryScope")) -ForegroundColor DarkGray
+    Write-UiRule -Character "-" -Color DarkCyan
+    Write-Host ""
+
+    if ($summary.Files.Count -eq 0) {
+        Write-Host ("  " + (Get-Text "CodeSummaryNoFiles")) -ForegroundColor Yellow
+        return
+    }
+
+    Write-SummaryMetric -Label (Get-Text "CodeSummaryFiles") -Value $summary.Files.Count -Color Cyan
+    Write-SummaryMetric -Label (Get-Text "CodeSummaryTotalLines") -Value $summary.TotalLines -Color Green
+    Write-SummaryMetric -Label (Get-Text "CodeSummaryNonEmptyLines") -Value $summary.NonEmptyLines -Color White
+    Write-SummaryMetric -Label (Get-Text "CodeSummaryBlankLines") -Value $summary.BlankLines -Color DarkGray
+    Write-SummaryMetric -Label (Get-Text "CodeSummaryScriptLines") -Value $summary.ScriptLines -Color Yellow
+    Write-SummaryMetric -Label (Get-Text "CodeSummaryDocsLines") -Value $summary.DocsLines -Color Magenta
+
+    Write-Host ""
+    Write-Host ("  " + (Get-Text "CodeSummaryByType")) -ForegroundColor Magenta
+    Write-Host ("  " + ("-" * 30)) -ForegroundColor DarkGray
+
+    $summary.Files |
+        Group-Object Kind |
+        Sort-Object @{ Expression = { ($_.Group | Measure-Object Lines -Sum).Sum }; Descending = $true } |
+        ForEach-Object {
+            $lineCount = ($_.Group | Measure-Object Lines -Sum).Sum
+            $fileCount = $_.Count
+            Write-Host ("  {0,-14} {1,5} {2}  {3,3} {4}" -f $_.Name, $lineCount, (Get-Text "CodeSummaryLineUnit"), $fileCount, (Get-Text "CodeSummaryFileUnit")) -ForegroundColor Gray
+        }
+
+    Write-Host ""
+    Write-Host ("  " + (Get-Text "CodeSummaryLargestFiles")) -ForegroundColor Magenta
+    Write-Host ("  " + ("-" * 30)) -ForegroundColor DarkGray
+
+    $summary.Files |
+        Sort-Object Lines -Descending |
+        Select-Object -First 5 |
+        ForEach-Object {
+            Write-Host ("  {0,5}  {1}" -f $_.Lines, $_.Path) -ForegroundColor Gray
+        }
+}
+
 function Show-Requirements {
     Initialize-Workspace
 
@@ -937,6 +1175,7 @@ function Show-MainMenu {
         Write-MenuSection -Title (Get-Text "MenuSectionSettings")
         Write-MenuItem -Number "9" -Title (Get-Text "ActionLanguageTitle") -Description (Get-Text "ActionLanguageDesc")
         Write-MenuItem -Number "10" -Title (Get-Text "ActionRequirementsTitle") -Description (Get-Text "ActionRequirementsDesc")
+        Write-MenuItem -Number "11" -Title (Get-Text "ActionSummaryTitle") -Description (Get-Text "ActionSummaryDesc")
         Write-MenuItem -Number "0" -Title (Get-Text "ActionExitTitle") -Description (Get-Text "ActionExitDesc")
         Write-Host ""
 
@@ -958,6 +1197,7 @@ function Show-MainMenu {
             "8" { Invoke-MenuAction { Open-Folder -Path $script:SourcesDir } }
             "9" { Invoke-MenuAction { Select-AppLanguage } }
             "10" { Invoke-MenuAction { Show-Requirements } }
+            "11" { Invoke-MenuAction { Show-CodeSummary } }
             "0" { return }
             default { Invoke-MenuAction { Write-Warn (Get-Text "InvalidChoice") } }
         }
@@ -974,6 +1214,11 @@ if ($SetupOnly -or $UpdateOnly) {
 
 if ($CheckOnly) {
     Show-Requirements
+    exit 0
+}
+
+if ($SummaryOnly) {
+    Show-CodeSummary
     exit 0
 }
 
